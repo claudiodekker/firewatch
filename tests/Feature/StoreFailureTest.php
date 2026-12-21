@@ -326,8 +326,9 @@ it('keeps recording dropped batches when the notice can\'t be written', function
 });
 
 it('loses no records when the workers of a parallel test run share the store', function () {
-    $workers = array_map(fn () => new Process(
-        [PHP_BINARY, 'vendor/bin/phpunit', '--no-configuration', '--bootstrap', 'vendor/autoload.php', 'tests/Fixtures/TestRun/ParallelWorkerTest.php'],
+    // Each worker gets its own PHPUnit cache, as on Windows the lock a finishing worker holds on a shared one fails a worker that is starting.
+    $workers = array_map(fn (int $worker) => new Process(
+        [PHP_BINARY, 'vendor/bin/phpunit', '--no-configuration', '--bootstrap', 'vendor/autoload.php', '--cache-directory', $this->storeDirectory."/phpunit-{$worker}", 'tests/Fixtures/TestRun/ParallelWorkerTest.php'],
         cwd: dirname(__DIR__, 2),
         env: ['FIREWATCH_CAPTURE_TESTS' => 'true', 'FIREWATCH_DATABASE' => $this->storeDirectory.'/firewatch.sqlite'],
         timeout: 120,
