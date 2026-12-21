@@ -1,5 +1,6 @@
 <?php
 
+use ClaudioDekker\Firewatch\Mcp\Detectors\FailingHttp;
 use ClaudioDekker\Firewatch\Mcp\FirewatchServer;
 use ClaudioDekker\Firewatch\Mcp\Tools\Detect;
 use ClaudioDekker\Firewatch\Mcp\Tools\Execution;
@@ -461,6 +462,47 @@ describe('where it ran', function () {
         ingest([fhpExecution('a', ''), fhpCall('a', 500)]);
 
         expect(fhpAnswer()['result']['findings'][0]['evidence']['ran_in'])->toBe([['source' => 'request', 'label' => __('firewatch::messages.rank_no_route'), 'calls' => 1]]);
+    });
+
+    it('materializes per-limit CTEs and resolves execution labels via records_execution', function () {
+        ingest([
+            fhpExecution('req', '/checkout', RecordType::REQUEST),
+            fhpExecution('cmd', 'orders:sync', RecordType::COMMAND),
+            fhpExecution('job', 'App\\Jobs\\ShipOrder', RecordType::JOB_ATTEMPT),
+            fhpExecution('task', 'prune-orders', RecordType::SCHEDULED_TASK),
+            fhpCall('req', 500, 'api.example.test'),
+            fhpCall('cmd', 502, 'api.example.test', ['execution_source' => 'command']),
+            fhpCall('task', 503, 'api.example.test', ['execution_source' => 'schedule']),
+            fhpCall('job', 500, fields: ['execution_source' => 'job'])->without('_group', 'host'),
+            fhpCall('job', 404, fields: ['execution_source' => 'job'])->without('_group', 'host'),
+            fhpCall('req', 500, 'ignored.example.test'),
+        ]);
+
+        $answer = fhpAnswer(['limit' => 2]);
+        $plans = detectorQueryPlans(new FailingHttp, threshold: 400, limit: 2);
+        $hostsQuery = $plans[array_key_last($plans)];
+        $planText = implode("\n", $hostsQuery['plan']);
+
+        expect($answer['result']['total'])->toBe(3)
+            ->and($answer['result']['findings'])->toHaveCount(2)
+            ->and($answer['result']['findings'][0]['evidence']['ran_in'])->toBe([
+                ['source' => 'command', 'label' => 'orders:sync', 'calls' => 1],
+                ['source' => 'request', 'label' => '/checkout', 'calls' => 1],
+                ['source' => 'schedule', 'label' => 'prune-orders', 'calls' => 1],
+            ])
+            ->and($answer['result']['findings'][1]['group'])->toBeNull()
+            ->and($answer['result']['findings'][1]['evidence']['ran_in'])->toBe([
+                ['source' => 'job', 'label' => 'App\\Jobs\\ShipOrder', 'calls' => 2],
+            ])
+            ->and($planText)->toContain('MATERIALIZE ranked')
+            ->and($planText)->toContain('MATERIALIZE shown_calls')
+            ->and($planText)->toContain('MATERIALIZE statuses')
+            ->and($planText)->toContain('MATERIALIZE urls')
+            ->and($planText)->toContain('MATERIALIZE carried')
+            ->and($planText)->toContain('MATERIALIZE labelled')
+            ->and($planText)->toContain('MATERIALIZE units')
+            ->and($planText)->toContain('SEARCH records USING INDEX records_execution')
+            ->and($planText)->not->toContain('COMPOUND QUERY');
     });
 });
 
