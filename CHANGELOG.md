@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Stop detect from hanging on large stores ([#372](https://github.com/claudiodekker/firewatch/pull/372))
+
 ## 1.0.0 - 2026-10-13
 
 The first release.
