@@ -9,6 +9,7 @@ use ClaudioDekker\Firewatch\Mcp\Refusal;
 use ClaudioDekker\Firewatch\Mcp\Stored;
 use ClaudioDekker\Firewatch\Mcp\Window;
 use ClaudioDekker\Firewatch\RecordType;
+use ClaudioDekker\Firewatch\Store\Cell;
 use ClaudioDekker\Firewatch\Store\Markers;
 use SQLite3;
 
@@ -76,20 +77,14 @@ class NPlusOne implements Detector
             return Judgement::notEvaluated($this->name(), $described, Reason::NO_RECORDS, caveats: $caveats);
         }
 
-        $ranked = $this->ranked($examination->executions, $threshold);
-        $reach = Fragment::reach();
-
-        $groups = Stored::rows($connection, "{$ranked->sql} SELECT eg, qg, max(runs) AS worst_runs, count(*) AS affected, sum(runs) AS total_runs, total(micros) AS total_micros,
-            {$reach}
-            FROM ranked GROUP BY eg, qg", $ranked->bindings, $window);
+        $groups = $this->groups($connection, $window, $examination->executions, $threshold);
 
         if ($groups === []) {
             return Judgement::of($this->name(), $described, examined: $examination->examined, total: 0, findings: [], caveats: $caveats);
         }
 
-        $details = $this->details($connection, $window, $ranked, $threshold);
-        $shown = Judgement::worst($groups, fn (array $a, array $b) => $this->worse($a, $b, $details['patterns']), $limit);
-        $findings = array_map(fn (array $row) => $this->finding($row, $details), $shown);
+        $shown = Judgement::worst($groups, fn (array $a, array $b) => $this->worse($a, $b, $threshold), $limit);
+        $findings = array_map(fn (array $row) => $this->finding($row, $threshold), $shown);
 
         return Judgement::of($this->name(), $described, examined: $examination->examined, total: count($groups), findings: $findings, caveats: $caveats);
     }
@@ -117,120 +112,122 @@ class NPlusOne implements Detector
      *
      * @param  array<string, mixed>  $a
      * @param  array<string, mixed>  $b
-     * @param  array<string, RunPattern>  $patterns
      */
-    protected function worse(array $a, array $b, array $patterns): int
+    protected function worse(array $a, array $b, int|float $threshold): int
     {
         $worst = fn (array $row) => [$row['worst_runs'], $row['total_micros']];
 
-        return [$patterns[$this->key($a)]->precedence(), ...$worst($b), $a['eg'], $a['qg']] <=> [$patterns[$this->key($b)]->precedence(), ...$worst($a), $b['eg'], $b['qg']];
+        return [
+            RunPattern::of($a['application'], $a['vendor'], $threshold)->precedence(),
+            ...$worst($b),
+            $a['eg'],
+            $a['qg'],
+        ] <=> [
+            RunPattern::of($b['application'], $b['vendor'], $threshold)->precedence(),
+            ...$worst($a),
+            $b['eg'],
+            $b['qg'],
+        ];
     }
 
     /**
-     * Get the SQL of the runs that qualify.
+     * Get the qualifying execution and query group pairs, with their worst and latest executions, call sites, sample query and run pattern counts.
+     *
+     * @return list<array<string, mixed>>
      */
-    protected function ranked(Fragment $executions, int|float $runs): Fragment
+    protected function groups(SQLite3 $connection, Window $window, Fragment $executions, int|float $runs): array
     {
         $trimmed = 'lower(ltrim(queries.sql, '.self::LEADING_WHITESPACE.'))';
+        $file = "replace(coalesce(file, ''), char(92), '/')";
+        $reach = Fragment::reach();
+        $callSites = self::CALL_SITES;
 
-        $sql = "{$executions->sql}, runs AS (
+        return Stored::rows($connection, "{$executions->sql}, runs AS (
             SELECT executions.execution_id, executions.group_hash AS eg, queries.group_hash AS qg, executions.id, executions.started_at, executions.user_id,
                 executions.duration, executions.type, executions.source, executions.label, count(*) AS runs, total(queries.duration) AS micros
             FROM executions JOIN queries ON queries.execution_id = executions.execution_id
             WHERE ({$trimmed} LIKE 'select%' OR {$trimmed} LIKE 'with%')
             GROUP BY executions.execution_id, queries.group_hash HAVING count(*) >= :runs
-        ), ranked AS (
+        ), ranked AS MATERIALIZED (
             SELECT *, ROW_NUMBER() OVER (PARTITION BY eg, qg ORDER BY runs DESC, micros DESC, started_at DESC, id DESC) AS worst_position,
                 ROW_NUMBER() OVER (PARTITION BY eg, qg ORDER BY started_at DESC, id DESC) AS latest_position
             FROM runs
-        )";
-
-        return new Fragment($sql, [
+        ), groups AS MATERIALIZED (
+            SELECT eg, qg, max(runs) AS worst_runs, count(*) AS affected, sum(runs) AS total_runs, total(micros) AS total_micros,
+                {$reach},
+                max(CASE WHEN worst_position = 1 THEN execution_id END) AS worst_execution_id,
+                max(CASE WHEN worst_position = 1 THEN micros END) AS worst_micros,
+                max(CASE WHEN worst_position = 1 THEN duration END) AS worst_duration,
+                max(CASE WHEN worst_position = 1 THEN type END) AS worst_type,
+                max(CASE WHEN worst_position = 1 THEN source END) AS worst_source,
+                max(CASE WHEN worst_position = 1 THEN label END) AS worst_label,
+                max(CASE WHEN latest_position = 1 THEN execution_id END) AS latest_execution_id
+            FROM ranked GROUP BY eg, qg
+        ), matched_queries AS MATERIALIZED (
+            SELECT ranked.eg, ranked.qg, ranked.execution_id, ranked.worst_position, queries.file, queries.line, queries.bindings, queries.sql
+            FROM ranked CROSS JOIN queries ON queries.execution_id = ranked.execution_id AND queries.group_hash IS ranked.qg
+            WHERE ({$trimmed} LIKE 'select%' OR {$trimmed} LIKE 'with%')
+        ), sites AS MATERIALIZED (
+            SELECT eg, qg, file, line, runs, position FROM (
+                SELECT eg, qg, file, line, count(*) AS runs,
+                    ROW_NUMBER() OVER (PARTITION BY eg, qg ORDER BY count(*) DESC, file, line) AS position
+                FROM matched_queries
+                GROUP BY eg, qg, file, line
+            ) WHERE position <= {$callSites}
+        ), sample_queries AS MATERIALIZED (
+            SELECT eg, qg, count(DISTINCT bindings) AS distinct_bindings, count(*) FILTER (WHERE bindings IS NULL) AS unpaired, min(sql) AS sql
+            FROM matched_queries
+            WHERE worst_position = 1
+            GROUP BY eg, qg
+        ), patterns AS MATERIALIZED (
+            SELECT eg, qg, coalesce(max(runs) FILTER (WHERE application), 0) AS application, coalesce(max(runs) FILTER (WHERE NOT application), 0) AS vendor FROM (
+                SELECT eg, qg, count(*) AS runs, ({$file} <> '' AND {$file} NOT LIKE 'vendor/%' AND {$file} NOT LIKE '%/vendor/%') AS application
+                FROM matched_queries
+                GROUP BY execution_id, qg, file, line
+            ) GROUP BY eg, qg
+        )
+        SELECT groups.eg, groups.qg, groups.worst_runs, groups.affected, groups.total_runs, groups.total_micros,
+            groups.first_seen, groups.last_seen, groups.actors, groups.anonymous,
+            groups.worst_execution_id, groups.worst_micros, groups.worst_duration, groups.worst_type, groups.worst_source, groups.worst_label,
+            groups.latest_execution_id,
+            sample_queries.distinct_bindings, sample_queries.unpaired, sample_queries.sql,
+            patterns.application, patterns.vendor,
+            (SELECT json_group_array(json_object('file', file, 'line', line, 'runs', runs)) FROM (
+                SELECT file, line, runs FROM sites WHERE sites.eg IS groups.eg AND sites.qg IS groups.qg ORDER BY position
+            )) AS call_sites
+        FROM groups
+        JOIN sample_queries ON sample_queries.eg IS groups.eg AND sample_queries.qg IS groups.qg
+        JOIN patterns ON patterns.eg IS groups.eg AND patterns.qg IS groups.qg", [
             ...$executions->bindings,
             'runs' => $runs,
-        ]);
-    }
-
-    /**
-     * Get the details of the findings, by the pair of groups.
-     *
-     * @return array{executions: array<string, array<string, mixed>>, sites: array<string, list<array<string, mixed>>>, queries: array<string, array<string, mixed>>, patterns: array<string, RunPattern>}
-     */
-    protected function details(SQLite3 $connection, Window $window, Fragment $ranked, int|float $threshold): array
-    {
-        $executions = [];
-        $sites = [];
-        $queries = [];
-        $patterns = [];
-
-        foreach (Stored::rows($connection, "{$ranked->sql} SELECT eg, qg, execution_id, runs, micros, duration, type, source, label, worst_position, latest_position FROM ranked WHERE worst_position = 1 OR latest_position = 1", $ranked->bindings, $window) as $row) {
-            $executions[$this->key($row)][$row['worst_position'] === 1 ? 'worst' : 'latest'] = $row;
-
-            if ($row['worst_position'] === 1 && $row['latest_position'] === 1) {
-                $executions[$this->key($row)]['latest'] = $row;
-            }
-        }
-
-        foreach (Stored::rows($connection, "{$ranked->sql} SELECT eg, qg, file, line, runs FROM (
-            SELECT ranked.eg, ranked.qg, queries.file, queries.line, count(*) AS runs,
-                ROW_NUMBER() OVER (PARTITION BY ranked.eg, ranked.qg ORDER BY count(*) DESC, queries.file, queries.line) AS position
-            FROM ranked JOIN queries ON queries.execution_id = ranked.execution_id AND queries.group_hash = ranked.qg
-            GROUP BY ranked.eg, ranked.qg, queries.file, queries.line) WHERE position <= ".self::CALL_SITES, $ranked->bindings, $window) as $row) {
-            $sites[$this->key($row)][] = [
-                'file' => $row['file'],
-                'line' => $row['line'],
-                ...CompiledView::of($row['file']),
-                'runs' => $row['runs'],
-            ];
-        }
-
-        foreach (Stored::rows($connection, "{$ranked->sql} SELECT ranked.eg, ranked.qg, count(DISTINCT queries.bindings) AS distinct_bindings, count(*) FILTER (WHERE queries.bindings IS NULL) AS unpaired, min(queries.sql) AS sql
-            FROM ranked JOIN queries ON queries.execution_id = ranked.execution_id AND queries.group_hash = ranked.qg
-            WHERE ranked.worst_position = 1 GROUP BY ranked.eg, ranked.qg", $ranked->bindings, $window) as $row) {
-            $queries[$this->key($row)] = $row;
-        }
-
-        $file = "replace(coalesce(queries.file, ''), char(92), '/')";
-
-        foreach (Stored::rows($connection, "{$ranked->sql} SELECT eg, qg, coalesce(max(runs) FILTER (WHERE application), 0) AS application, coalesce(max(runs) FILTER (WHERE NOT application), 0) AS vendor FROM (
-            SELECT ranked.eg, ranked.qg, count(*) AS runs, ({$file} <> '' AND {$file} NOT LIKE 'vendor/%' AND {$file} NOT LIKE '%/vendor/%') AS application
-            FROM ranked JOIN queries ON queries.execution_id = ranked.execution_id AND queries.group_hash = ranked.qg
-            GROUP BY ranked.execution_id, ranked.qg, queries.file, queries.line) GROUP BY eg, qg", $ranked->bindings, $window) as $row) {
-            $patterns[$this->key($row)] = RunPattern::of($row['application'], $row['vendor'], $threshold);
-        }
-
-        return [
-            'executions' => $executions,
-            'sites' => $sites,
-            'queries' => $queries,
-            'patterns' => $patterns,
-        ];
+        ], $window);
     }
 
     /**
      * Get the finding of one execution group and query group.
      *
      * @param  array<string, mixed>  $row
-     * @param  array{executions: array<string, array<string, mixed>>, sites: array<string, list<array<string, mixed>>>, queries: array<string, array<string, mixed>>, patterns: array<string, RunPattern>}  $details
      */
-    protected function finding(array $row, array $details): Finding
+    protected function finding(array $row, int|float $threshold): Finding
     {
-        $key = $this->key($row);
-        $worst = $details['executions'][$key]['worst'];
-        $latest = $details['executions'][$key]['latest'];
-        $query = $details['queries'][$key];
-        $label = RecordType::from($worst['type'])->groupLabel($worst['label']);
-        $share = is_numeric($worst['duration']) ? Percentile::percent($worst['micros'], $worst['duration']) : null;
+        $label = RecordType::from($row['worst_type'])->groupLabel($row['worst_label']);
+        $share = is_numeric($row['worst_duration']) ? Percentile::percent($row['worst_micros'], $row['worst_duration']) : null;
+        $pattern = RunPattern::of($row['application'], $row['vendor'], $threshold);
+        $sites = array_map(fn (array $site) => [
+            'file' => $site['file'],
+            'line' => $site['line'],
+            ...CompiledView::of($site['file']),
+            'runs' => $site['runs'],
+        ], Cell::json($row['call_sites']));
 
         $reached = [
             ...$row,
             'group_hash' => $row['eg'],
-            'latest_execution_id' => $latest['execution_id'],
         ];
 
         return Finding::from(
             $reached,
-            name: "{$label}: {$query['sql']}",
+            name: "{$label}: {$row['sql']}",
             count: $row['worst_runs'],
             evidence: [
                 'worst_runs' => $row['worst_runs'],
@@ -238,25 +235,15 @@ class NPlusOne implements Detector
                 'total_runs' => $row['total_runs'],
                 'total_ms' => Stored::milliseconds($row['total_micros']),
                 'worst_share_pct' => $share,
-                'distinct_bindings' => $query['unpaired'] > 0 ? null : $query['distinct_bindings'],
-                'pattern' => $details['patterns'][$key]->value,
+                'distinct_bindings' => $row['unpaired'] > 0 ? null : $row['distinct_bindings'],
+                'pattern' => $pattern->value,
                 'unit' => [
-                    'source' => $worst['source'],
+                    'source' => $row['worst_source'],
                     'label' => $label,
                 ],
-                'call_sites' => $details['sites'][$key],
+                'call_sites' => $sites,
             ],
-            worstExecutionId: $worst['execution_id'],
+            worstExecutionId: $row['worst_execution_id'],
         );
-    }
-
-    /**
-     * Get the key of the pair of an execution group and a query group.
-     *
-     * @param  array<string, mixed>  $row
-     */
-    protected function key(array $row): string
-    {
-        return "{$row['eg']}|{$row['qg']}";
     }
 }
