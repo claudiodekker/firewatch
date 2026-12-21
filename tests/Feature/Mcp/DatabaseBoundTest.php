@@ -1,5 +1,6 @@
 <?php
 
+use ClaudioDekker\Firewatch\Mcp\Detectors\DatabaseBound;
 use ClaudioDekker\Firewatch\Mcp\FirewatchServer;
 use ClaudioDekker\Firewatch\Mcp\Tools\Detect;
 use ClaudioDekker\Firewatch\Mcp\Tools\Execution;
@@ -322,6 +323,40 @@ describe('the typical share', function () {
         ingest(dbbShares([0, 0, 90]));
 
         expect(dbbAnswer()['result']['verdict'])->toBe('clean');
+    });
+
+    it('counts a request without an execution id as having zero query time', function () {
+        ingest([
+            ...dbbRequest('first', 100_000, 90_000, '/orders', ['timestamp' => DBB_AT]),
+            ...dbbRequest('second', 100_000, 90_000, '/orders', ['timestamp' => DBB_AT + 1]),
+            syntheticRecord(RecordType::REQUEST)->with([
+                '_group' => md5('/orders'),
+                'route_path' => '/orders',
+                'timestamp' => DBB_AT + 2,
+                'duration' => 100_000,
+                'queries' => 0,
+            ])->without('trace_id'),
+        ]);
+
+        $evidence = dbbAnswer()['result']['findings'][0]['evidence'];
+
+        expect($evidence)->toMatchArray([
+            'requests' => 3,
+            'basis' => 'median',
+            'share_pct' => 90.0,
+            'aggregate_share_pct' => 60.0,
+        ]);
+    });
+
+    it('pre-aggregates query durations in a materialized CTE without a correlated scalar subquery', function () {
+        ingest([...dbbShares([80, 80, 80]), ...dbbRequest('quiet', 50_000, 0, '/quiet')]);
+
+        $plans = detectorQueryPlans(new DatabaseBound, threshold: 60);
+        $groupsQuery = array_values(array_filter($plans, fn (array $entry) => str_contains($entry['sql'], 'judged')))[0];
+        $planText = implode("\n", $groupsQuery['plan']);
+
+        expect($planText)->toContain('MATERIALIZE query_totals')
+            ->and($planText)->not->toContain('CORRELATED SCALAR SUBQUERY');
     });
 });
 
