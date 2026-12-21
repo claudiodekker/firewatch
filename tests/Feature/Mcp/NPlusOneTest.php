@@ -1,5 +1,6 @@
 <?php
 
+use ClaudioDekker\Firewatch\Mcp\Detectors\NPlusOne;
 use ClaudioDekker\Firewatch\Mcp\FirewatchServer;
 use ClaudioDekker\Firewatch\Mcp\Tools\Detect;
 use ClaudioDekker\Firewatch\Mcp\Tools\Execution;
@@ -446,6 +447,45 @@ describe('a finding', function () {
         ingest(npoRun('one', 3));
 
         expect(npoAnswer()['result']['findings'][0]['evidence']['distinct_bindings'])->toBeNull();
+    });
+
+    it('keeps null file, line and group hashes intact in findings and call sites', function () {
+        ingest([
+            npoExecution('one', '/orders', fields: ['queries' => 3])->without('_group'),
+            ...array_map(
+                fn () => npoQuery('one', NPO_USER_SQL, ['file' => null, 'line' => null])->without('_group'),
+                range(1, 3),
+            ),
+        ]);
+
+        $finding = npoAnswer()['result']['findings'][0];
+
+        expect($finding['group'])->toBeNull()
+            ->and($finding['evidence']['pattern'])->toBe('unknown')
+            ->and($finding['evidence']['distinct_bindings'])->toBeNull()
+            ->and($finding['evidence']['call_sites'])->toBe([
+                ['file' => null, 'line' => null, 'runs' => 3],
+            ]);
+    });
+
+    it('computes ranked once in a single materialized query using records_execution', function () {
+        ingest([
+            ...npoRun('first', 3, '/orders', fields: ['file' => 'app/A.php', 'line' => 10]),
+            ...npoRun('second', 4, '/invoices', fields: ['file' => 'app/B.php', 'line' => 20]),
+        ]);
+
+        $plans = detectorQueryPlans(new NPlusOne, threshold: 3);
+        $rankedQueries = array_values(array_filter($plans, fn (array $entry) => str_contains($entry['sql'], 'ranked')));
+        $planText = implode("\n", $rankedQueries[0]['plan'] ?? []);
+
+        expect($rankedQueries)->toHaveCount(1)
+            ->and($planText)->toContain('MATERIALIZE ranked')
+            ->and($planText)->toContain('MATERIALIZE groups')
+            ->and($planText)->toContain('MATERIALIZE matched_queries')
+            ->and($planText)->toContain('MATERIALIZE sites')
+            ->and($planText)->toContain('MATERIALIZE sample_queries')
+            ->and($planText)->toContain('MATERIALIZE patterns')
+            ->and($planText)->toContain('SEARCH records USING INDEX records_execution');
     });
 });
 

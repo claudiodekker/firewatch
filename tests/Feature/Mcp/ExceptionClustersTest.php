@@ -1,5 +1,6 @@
 <?php
 
+use ClaudioDekker\Firewatch\Mcp\Detectors\ExceptionClusters;
 use ClaudioDekker\Firewatch\Mcp\FirewatchServer;
 use ClaudioDekker\Firewatch\Mcp\Tools\Detect;
 use ClaudioDekker\Firewatch\Mcp\Tools\Execution;
@@ -530,6 +531,42 @@ describe('the units', function () {
 
         expect($result)->toMatchArray(['verdict' => 'findings', 'examined' => 0])
             ->and($result['findings'][0]['evidence']['units'])->toBe([['source' => 'command', 'label' => 'reports:build', 'occurrences' => 1]]);
+    });
+
+    it('resolves execution labels for all four execution types without a union scan', function () {
+        ingest([
+            excExecution('req', '/orders', RecordType::REQUEST),
+            excExecution('cmd', 'orders:sync', RecordType::COMMAND),
+            excExecution('job', 'App\\Jobs\\ShipOrder', RecordType::JOB_ATTEMPT),
+            excExecution('task', 'prune-orders', RecordType::SCHEDULED_TASK),
+            excException('req', 'RuntimeException', ['execution_source' => 'request']),
+            excException('cmd', 'RuntimeException', ['execution_source' => 'command']),
+            excException('job', 'RuntimeException', ['execution_source' => 'job']),
+            excException('task', 'DomainException', ['execution_source' => 'schedule']),
+        ]);
+
+        $answer = excAnswer();
+        $units = array_column(array_column($answer['result']['findings'], 'evidence'), 'units', 'class');
+        $plans = detectorQueryPlans(new ExceptionClusters, threshold: 1);
+        $unitsQuery = $plans[array_key_last($plans)];
+        $planText = implode("\n", $unitsQuery['plan']);
+
+        expect($units)->toBe([
+            'RuntimeException' => [
+                ['source' => 'command', 'label' => 'orders:sync', 'occurrences' => 1],
+                ['source' => 'job', 'label' => 'App\\Jobs\\ShipOrder', 'occurrences' => 1],
+                ['source' => 'request', 'label' => '/orders', 'occurrences' => 1],
+            ],
+            'DomainException' => [
+                ['source' => 'schedule', 'label' => 'prune-orders', 'occurrences' => 1],
+            ],
+        ])
+            ->and($unitsQuery['sql'])->not->toContain('UNION ALL')
+            ->and($planText)->toContain('MATERIALIZE occurrences')
+            ->and($planText)->toContain('MATERIALIZE carried')
+            ->and($planText)->toContain('MATERIALIZE labelled')
+            ->and($planText)->toContain('SEARCH records USING INDEX records_execution')
+            ->and($planText)->not->toContain('COMPOUND QUERY');
     });
 });
 

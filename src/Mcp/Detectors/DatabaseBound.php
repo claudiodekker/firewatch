@@ -107,10 +107,18 @@ class DatabaseBound implements Detector
         $rank = Percentile::MEDIAN->nearestRank();
         $reach = Fragment::reach();
 
-        return Stored::rows($connection, "{$requests->sql}, judged AS (
-            SELECT group_hash, id, started_at, execution_id, label AS route_path, NULLIF(user_id, '') AS user_id, duration AS duration_micros,
-                (SELECT total(queries.duration) FROM queries WHERE queries.execution_id = executions.execution_id) AS query_micros
-            FROM executions WHERE duration > 0
+        return Stored::rows($connection, "{$requests->sql}, query_totals AS MATERIALIZED (
+            SELECT execution_id, total(duration) AS query_micros
+            FROM queries
+            WHERE execution_id IN (SELECT execution_id FROM executions WHERE duration > 0)
+            GROUP BY execution_id
+        ), judged AS (
+            SELECT executions.group_hash, executions.id, executions.started_at, executions.execution_id, executions.label AS route_path,
+                NULLIF(executions.user_id, '') AS user_id, executions.duration AS duration_micros,
+                coalesce(query_totals.query_micros, 0.0) AS query_micros
+            FROM executions
+            LEFT JOIN query_totals ON query_totals.execution_id = executions.execution_id
+            WHERE executions.duration > 0
         ), ranked AS (
             SELECT *, count(*) OVER (PARTITION BY group_hash) AS n,
                 ROW_NUMBER() OVER (PARTITION BY group_hash ORDER BY query_micros * 1.0 / duration_micros, id) AS by_share,

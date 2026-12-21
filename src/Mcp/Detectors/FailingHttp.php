@@ -116,23 +116,29 @@ class FailingHttp implements Detector
                 max(CASE WHEN by_latest = 1 THEN execution_id END) AS latest_execution_id,
                 {$reach}
             FROM placed GROUP BY group_hash HAVING count(*) FILTER (WHERE failed) > 0
-        ), ranked AS (
+        ), ranked AS MATERIALIZED (
             SELECT *, count(*) OVER () AS total FROM hosts
             ORDER BY {$worstFirst} LIMIT :limit
-        ), statuses AS (
-            SELECT group_hash, status, count(*) AS calls FROM calls WHERE failed GROUP BY group_hash, status
-        ), urls AS (
+        ), shown_calls AS MATERIALIZED (
+            SELECT calls.group_hash, calls.source, calls.url, calls.execution_id, calls.status
+            FROM calls
+            WHERE calls.failed AND EXISTS (SELECT 1 FROM ranked WHERE ranked.group_hash IS calls.group_hash)
+        ), statuses AS MATERIALIZED (
+            SELECT group_hash, status, count(*) AS calls FROM shown_calls GROUP BY group_hash, status
+        ), urls AS MATERIALIZED (
             SELECT group_hash, url, count(*) AS failures,
                 ROW_NUMBER() OVER (PARTITION BY group_hash ORDER BY count(*) DESC, url) AS position
-            FROM calls WHERE failed GROUP BY group_hash, url
-        ), labelled AS (
-            SELECT execution_id, type, COALESCE(label, '') AS label, ROW_NUMBER() OVER (PARTITION BY execution_id ORDER BY started_at DESC, id DESC) AS position
-            FROM (SELECT DISTINCT execution_id FROM calls WHERE failed AND execution_id IS NOT NULL) AS carried JOIN labels USING (execution_id)
-        ), units AS (
-            SELECT calls.group_hash, calls.source, labelled.type, labelled.label, count(*) AS calls,
-                ROW_NUMBER() OVER (PARTITION BY calls.group_hash ORDER BY count(*) DESC, calls.source, labelled.label) AS position
-            FROM calls LEFT JOIN labelled ON labelled.execution_id = calls.execution_id AND labelled.position = 1
-            WHERE calls.failed GROUP BY calls.group_hash, calls.source, labelled.type, labelled.label
+            FROM shown_calls GROUP BY group_hash, url
+        ), carried AS MATERIALIZED (
+            SELECT DISTINCT execution_id FROM shown_calls WHERE execution_id IS NOT NULL
+        ), labelled AS MATERIALIZED (
+            SELECT labels.execution_id, labels.type, COALESCE(labels.label, '') AS label, ROW_NUMBER() OVER (PARTITION BY labels.execution_id ORDER BY labels.started_at DESC, labels.id DESC) AS position
+            FROM carried CROSS JOIN labels ON labels.execution_id = carried.execution_id
+        ), units AS MATERIALIZED (
+            SELECT shown_calls.group_hash, shown_calls.source, labelled.type, labelled.label, count(*) AS calls,
+                ROW_NUMBER() OVER (PARTITION BY shown_calls.group_hash ORDER BY count(*) DESC, shown_calls.source, labelled.label) AS position
+            FROM shown_calls LEFT JOIN labelled ON labelled.execution_id = shown_calls.execution_id AND labelled.position = 1
+            GROUP BY shown_calls.group_hash, shown_calls.source, labelled.type, labelled.label
         )
         SELECT group_hash, host, calls, answered, failures, latest_execution_id, first_seen, last_seen, actors, anonymous, total,
             (SELECT json_group_object(status, calls) FROM (

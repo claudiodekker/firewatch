@@ -2,10 +2,13 @@
 
 use ClaudioDekker\Firewatch\Configuration\Configuration;
 use ClaudioDekker\Firewatch\FirewatchServiceProvider;
+use ClaudioDekker\Firewatch\Mcp\Detectors\Detector;
 use ClaudioDekker\Firewatch\Mcp\FirewatchServer;
+use ClaudioDekker\Firewatch\Mcp\Window;
 use ClaudioDekker\Firewatch\Notices;
 use ClaudioDekker\Firewatch\RecordType;
 use ClaudioDekker\Firewatch\Store\FailureLog;
+use ClaudioDekker\Firewatch\Store\Markers;
 use ClaudioDekker\Firewatch\Store\Reader;
 use ClaudioDekker\Firewatch\Store\Writer;
 use ClaudioDekker\Firewatch\Tests\Support\Answers;
@@ -209,6 +212,50 @@ function storeRows(string $sql): array
 
         return $rows;
     });
+}
+
+/**
+ * Run a detector against the store and return each prepared query with its EXPLAIN QUERY PLAN lines.
+ *
+ * @return list<array{sql: string, plan: list<string>}>
+ */
+function detectorQueryPlans(Detector $detector, int|float $threshold, int $limit = 20): array
+{
+    $connection = new class(app(Configuration::class)->database, SQLITE3_OPEN_READONLY) extends SQLite3
+    {
+        /** @var list<string> */
+        public array $queries = [];
+
+        public function prepare(string $query): SQLite3Stmt|false
+        {
+            $this->queries[] = $query;
+
+            return parent::prepare($query);
+        }
+    };
+
+    try {
+        $meta = Markers::read($connection);
+        $connection->queries = [];
+        $detector->judge($connection, $meta, Window::between(null, null, 'UTC'), $threshold, null, $limit);
+
+        $plans = [];
+
+        foreach ($connection->queries as $sql) {
+            $result = $connection->query("EXPLAIN QUERY PLAN {$sql}");
+            $details = [];
+
+            while (($row = $result->fetchArray(SQLITE3_ASSOC)) !== false) {
+                $details[] = $row['detail'];
+            }
+
+            $plans[] = ['sql' => $sql, 'plan' => $details];
+        }
+
+        return $plans;
+    } finally {
+        $connection->close();
+    }
 }
 
 /**
