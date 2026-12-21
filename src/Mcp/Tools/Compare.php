@@ -182,7 +182,7 @@ class Compare extends Tool
 
         $inWindow = $window->count($connection);
 
-        $comparison = $type === null || $by === null || $inWindow === 0
+        $comparison = $type === null || $inWindow === 0
             ? null
             : Comparison::of($connection, $type, $by, $window, $boundary, $coverageStart, $group, $limit);
 
