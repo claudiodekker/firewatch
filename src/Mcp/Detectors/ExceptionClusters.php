@@ -157,12 +157,14 @@ class ExceptionClusters implements Detector
      */
     protected function units(SQLite3 $connection, Window $window, array $hashes): array
     {
-        $rows = Stored::rows($connection, Executions::labels().", occurrences AS (
+        $rows = Stored::rows($connection, Executions::labels().", occurrences AS MATERIALIZED (
             SELECT execution_id, execution_source AS source, group_hash
             FROM exceptions WHERE {$window->condition(RecordType::EXCEPTION)} AND group_hash IN (SELECT value FROM json_each(:hashes))
-        ), labelled AS (
-            SELECT execution_id, type, COALESCE(label, '') AS label, ROW_NUMBER() OVER (PARTITION BY execution_id ORDER BY started_at DESC, id DESC) AS position
-            FROM (SELECT DISTINCT execution_id FROM occurrences WHERE execution_id IS NOT NULL) AS carried JOIN labels USING (execution_id)
+        ), carried AS MATERIALIZED (
+            SELECT DISTINCT execution_id FROM occurrences WHERE execution_id IS NOT NULL
+        ), labelled AS MATERIALIZED (
+            SELECT labels.execution_id, labels.type, COALESCE(labels.label, '') AS label, ROW_NUMBER() OVER (PARTITION BY labels.execution_id ORDER BY labels.started_at DESC, labels.id DESC) AS position
+            FROM carried CROSS JOIN labels ON labels.execution_id = carried.execution_id
         ), units AS (
             SELECT occurrences.group_hash, occurrences.source, labelled.type, labelled.label, count(*) AS occurrences,
                 ROW_NUMBER() OVER (PARTITION BY occurrences.group_hash ORDER BY count(*) DESC, occurrences.source, labelled.label) AS position

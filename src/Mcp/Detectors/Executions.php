@@ -65,14 +65,15 @@ class Executions
      */
     public static function labels(): string
     {
-        $branches = array_map(fn (RecordType $type) => sprintf(
-            "SELECT id, execution_id, started_at, '%s' AS type, %s AS label FROM %s",
+        $types = ExecutionType::records();
+        $in = implode(', ', array_map(fn (RecordType $type) => "'{$type->value}'", $types));
+        $cases = implode(' ', array_map(fn (RecordType $type) => sprintf(
+            "WHEN '%s' THEN json_extract(data, '$.%s')",
             $type->value,
             $type->labelColumn(),
-            $type->view(),
-        ), ExecutionType::records());
+        ), $types));
 
-        return 'WITH labels AS ('.implode(' UNION ALL ', $branches).')';
+        return "WITH labels AS (SELECT id, execution_id, started_at, type, CASE type {$cases} END AS label FROM records WHERE type IN ({$in}))";
     }
 
     /**
